@@ -4,7 +4,6 @@ package job
 import (
 	"bufio"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,47 +18,6 @@ import (
 	"github.com/aatng-gh/ytgrab/internal/ytdlp"
 )
 
-// Status is where a job is in its life.
-type Status string
-
-const (
-	Idle        Status = "idle"
-	Starting    Status = "starting"
-	Downloading Status = "downloading"
-	Processing  Status = "processing" // see State.Phase
-	Cancelling  Status = "cancelling"
-	Done        Status = "done"
-	Failed      Status = "failed"
-	Cancelled   Status = "cancelled"
-)
-
-// Running reports whether a process is (or is about to be) alive.
-func (s Status) Running() bool {
-	return s == Starting || s == Downloading || s == Processing || s == Cancelling
-}
-
-// maxLogLines caps State.Log.
-const maxLogLines = 2000
-
-// State is everything the view shows about the current or last job. Runner
-// hands out copies, so the view never shares memory with the runner.
-type State struct {
-	Status Status
-	// Phase is set while Status is Processing.
-	Phase ytdlp.Phase
-	// Progress is 0…1, or -1 when indeterminate.
-	Progress   float64
-	Speed, ETA string
-	Title      string
-	// Error is the last error yt-dlp reported, or why the job failed.
-	Error string
-	// File is the last file yt-dlp wrote, for Reveal in Finder.
-	File string
-	// Log is the command line and every output line except progress, newest
-	// last, ending with the outcome.
-	Log []string
-}
-
 // Runner owns the yt-dlp process and the job's state.
 type Runner struct {
 	// onChange is called after every state change, from any goroutine. The app
@@ -68,16 +26,15 @@ type Runner struct {
 	// killAfter is how long Cancel waits after SIGTERM before SIGKILL.
 	killAfter time.Duration
 
-	mu        sync.Mutex
-	state     State
-	proc      *proc // the running yt-dlp, nil between jobs
-	jar       *cookies.Jar
-	cancelled bool
+	mu    sync.Mutex
+	state State
+	proc  *proc // the running yt-dlp, nil between jobs
 }
 
 // proc is one yt-dlp process and what winds it up.
 type proc struct {
 	cmd *exec.Cmd
+	jar *cookies.Jar
 	// out and errs are the read ends of its stdout and stderr.
 	out, errs *os.File
 	// reaped is set, under Runner.mu, the moment Wait returns: from then on
@@ -101,27 +58,12 @@ func (r *Runner) State() State {
 	return s
 }
 
-// update changes the state under the lock, then reports the change.
-func (r *Runner) update(fn func(s *State)) {
-	r.mu.Lock()
-	fn(&r.state)
-	r.mu.Unlock()
-	r.onChange()
-}
-
-func (s *State) log(line string) {
-	s.Log = append(s.Log, line)
-	if over := len(s.Log) - maxLogLines; over > 0 {
-		s.Log = append(s.Log[:0], s.Log[over:]...)
-	}
-}
-
 // Start validates req, writes a cookie jar if needed, and launches yt-dlp in
 // its own process group. A request that can't run returns an error and
 // leaves the state alone; a failure to launch is recorded as Failed.
 func (r *Runner) Start(req request.Request, found tools.Found) error {
-	if problems := req.Validate(); len(problems) > 0 {
-		return errors.New(problems[0].Message)
+	if msg := req.Validate().First(); msg != "" {
+		return errors.New(msg)
 	}
 	if !found.Ready() {
 		return errors.New("yt-dlp or ffmpeg is missing")
@@ -133,11 +75,10 @@ func (r *Runner) Start(req request.Request, found tools.Found) error {
 		return errors.New("a download is already running")
 	}
 	r.state = State{Status: Starting, Progress: -1}
-	r.cancelled = false
+	var jar *cookies.Jar
 
 	fail := func(msg string) error {
-		r.jar.Remove()
-		r.jar = nil
+		jar.Remove()
 		r.state.Status, r.state.Error, r.state.Progress = Failed, msg, 0
 		r.state.log("— " + msg + " —")
 		go r.onChange()
@@ -146,11 +87,11 @@ func (r *Runner) Start(req request.Request, found tools.Found) error {
 
 	inv := ytdlp.Invocation{FFmpegDir: filepath.Dir(found.FFmpeg.Path)}
 	if req.Auth.Mode == request.PastedCookies {
-		jar, err := cookies.Write(req.Auth.Cookies)
+		var err error
+		jar, err = cookies.Write(req.Auth.Cookies)
 		if err != nil {
 			return fail("Couldn't store the cookies: " + err.Error())
 		}
-		r.jar = jar
 		inv.CookieJar = jar.Path
 	}
 	args := ytdlp.Args(req, inv)
@@ -184,7 +125,7 @@ func (r *Runner) Start(req request.Request, found tools.Found) error {
 		return fail("Couldn't start yt-dlp: " + err.Error())
 	}
 
-	r.proc = &proc{cmd: cmd, out: outR, errs: errR, exited: make(chan struct{})}
+	r.proc = &proc{cmd: cmd, jar: jar, out: outR, errs: errR, exited: make(chan struct{})}
 	go r.onChange()
 	go r.wait(r.proc)
 	return nil
@@ -196,43 +137,16 @@ func (r *Runner) read(f *os.File, done *sync.WaitGroup) {
 	for {
 		line, err := br.ReadString('\n')
 		if line = strings.TrimSpace(line); line != "" {
-			r.handle(line)
+			parsed := ytdlp.ParseLine(line)
+			r.mu.Lock()
+			r.state.apply(line, parsed)
+			r.mu.Unlock()
+			r.onChange()
 		}
 		if err != nil {
 			return
 		}
 	}
-}
-
-func (r *Runner) handle(line string) {
-	parsed := ytdlp.ParseLine(line)
-	r.update(func(s *State) {
-		if p := parsed.Progress; p != nil {
-			if s.Status == Starting || s.Status == Downloading || s.Status == Processing {
-				s.Status, s.Phase = Downloading, ""
-				s.Progress = -1
-				if p.Percent >= 0 {
-					s.Progress = min(max(p.Percent/100, 0), 1)
-				}
-				s.Speed, s.ETA = p.Speed, p.ETA
-				if p.Title != "" {
-					s.Title = p.Title
-				}
-			}
-			return
-		}
-		s.log(line)
-		if parsed.File != "" {
-			s.File = parsed.File
-		}
-		if parsed.Error != "" {
-			s.Error = parsed.Error
-		}
-		if parsed.Phase != "" && s.Status != Cancelling && s.Status.Running() {
-			s.Status, s.Phase = Processing, parsed.Phase
-			s.Progress, s.Speed, s.ETA = -1, "", ""
-		}
-	})
 }
 
 // wait reads p's output until it exits, then records the outcome.
@@ -269,42 +183,11 @@ func (r *Runner) wait(p *proc) {
 
 	// The jar goes before the outcome is published, so nothing that sees the
 	// job finished can find it still on disk.
-	r.mu.Lock()
-	jar := r.jar
-	r.jar = nil
-	r.mu.Unlock()
-	jar.Remove()
+	p.jar.Remove()
 
 	r.mu.Lock()
 	r.proc = nil
-	s := &r.state
-	var exitErr *exec.ExitError
-	switch {
-	case err == nil:
-		s.Status, s.Progress = Done, 1
-	case r.cancelled:
-		s.Status = Cancelled
-	case errors.As(err, &exitErr) && !exitErr.Exited():
-		// A crash, or something else killing it: not the user's cancel.
-		s.Status = Failed
-		sig := exitErr.Sys().(syscall.WaitStatus).Signal()
-		s.Error = fmt.Sprintf("yt-dlp stopped unexpectedly (%v).", sig)
-	default:
-		s.Status = Failed
-		if s.Error == "" {
-			code := -1
-			if exitErr != nil {
-				code = exitErr.ExitCode()
-			}
-			s.Error = fmt.Sprintf("yt-dlp exited with code %d.", code)
-		}
-	}
-	if s.Status != Done {
-		s.Progress = 0
-	}
-	s.Phase, s.Speed, s.ETA = "", "", ""
-	outcome := map[Status]string{Done: "Done", Cancelled: "Cancelled", Failed: s.Error}[s.Status]
-	s.log("— " + outcome + " —")
+	r.state.finish(err)
 	r.mu.Unlock()
 
 	close(p.exited)
@@ -316,12 +199,11 @@ func (r *Runner) wait(p *proc) {
 func (r *Runner) Cancel() {
 	r.mu.Lock()
 	p := r.proc
-	if p == nil || p.reaped || r.cancelled {
+	if p == nil || p.reaped || r.state.Status == Cancelling {
 		// Nothing to stop: a reaped yt-dlp has already decided the outcome.
 		r.mu.Unlock()
 		return
 	}
-	r.cancelled = true
 	r.state.Status = Cancelling
 	r.state.Speed, r.state.ETA = "", ""
 	r.mu.Unlock()

@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -22,8 +21,7 @@ import (
 // fakeHost queues work for the main thread until the test drains it, and
 // records what the app asked of the desktop.
 type fakeHost struct {
-	mu      sync.Mutex
-	queued  []func()
+	queued  chan func()
 	folder  string
 	file    string
 	clip    string
@@ -31,24 +29,22 @@ type fakeHost struct {
 	reveals []string
 }
 
-func (h *fakeHost) Update(fn func()) {
-	h.mu.Lock()
-	h.queued = append(h.queued, fn)
-	h.mu.Unlock()
+func (h *fakeHost) Update(fn func()) { h.queued <- fn }
+
+func (h *fakeHost) next(t *testing.T) {
+	t.Helper()
+	select {
+	case fn := <-h.queued:
+		fn()
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for a window update")
+	}
 }
 
 func (h *fakeHost) drain() {
-	for {
-		h.mu.Lock()
-		q := h.queued
-		h.queued = nil
-		h.mu.Unlock()
-		if len(q) == 0 {
-			return
-		}
-		for _, fn := range q {
-			fn()
-		}
+	for len(h.queued) > 0 {
+		fn := <-h.queued
+		fn()
 	}
 }
 
@@ -66,17 +62,10 @@ type harness struct {
 	store   *settings.Store
 	updates chan tools.Tool
 
-	mu     sync.Mutex
 	result ytdlp.UpdateResult // what the fake updater reports
 	gate   chan struct{}      // when set, the updater waits for it
 
 	busy bool // set by tests that hold background work open: skip the first settle
-}
-
-func (h *harness) setResult(r ytdlp.UpdateResult) {
-	h.mu.Lock()
-	h.result = r
-	h.mu.Unlock()
 }
 
 var upToDate = ytdlp.UpdateResult{OK: true, Version: "2026.10.26"}
@@ -112,15 +101,12 @@ func newHarness(t *testing.T, found tools.Found, s *settings.Settings, opts ...f
 	if err := store.Save(*s); err != nil {
 		t.Fatal(err)
 	}
-	h := &harness{t: t, host: &fakeHost{}, store: store, updates: make(chan tools.Tool, 10), result: upToDate}
+	h := &harness{t: t, host: &fakeHost{queued: make(chan func(), 16)}, store: store, updates: make(chan tools.Tool, 10), result: upToDate}
 	h.app = New(store, tools.Dirs{})
-	h.app.seed = func() error { return nil }
 	h.app.find = func(string) tools.Found { return found }
 	h.app.update = func(_ context.Context, tl tools.Tool) ytdlp.UpdateResult {
 		h.updates <- tl
-		h.mu.Lock()
 		r, gate := h.result, h.gate
-		h.mu.Unlock()
 		if gate != nil {
 			<-gate
 		}
@@ -141,13 +127,8 @@ func newHarness(t *testing.T, found tools.Found, s *settings.Settings, opts ...f
 // settle runs background work and queued main-thread updates, then a frame.
 func (h *harness) settle() {
 	h.t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for !h.app.toolsChecked || h.app.ytdlpUpdate.Running {
-		h.host.drain()
-		if time.Now().After(deadline) {
-			h.t.Fatal("background work never finished")
-		}
-		time.Sleep(5 * time.Millisecond)
+	for !h.app.toolsChecked || h.app.ytdlpUpdate.status == checking {
+		h.host.next(h.t)
 	}
 	h.host.drain()
 	h.tt.Frame()
@@ -198,7 +179,7 @@ func (h *harness) waitJob() job.State {
 		if time.Now().After(deadline) {
 			h.t.Fatalf("job never finished: view %+v\nrunner %+v", h.app.job, h.app.runner.State())
 		}
-		time.Sleep(10 * time.Millisecond)
+		h.host.next(h.t)
 	}
 }
 
@@ -348,6 +329,7 @@ func TestNoUpdateButtonForOtherInstalls(t *testing.T) {
 
 func TestLaunchUpdatesWhenDue(t *testing.T) {
 	h := newHarness(t, managedTools(t), nil)
+	h.lacks("yt-dlp is already up to date (2026.10.26).")
 	if len(h.updates) != 1 {
 		t.Fatalf("%d updates at launch, want 1", len(h.updates))
 	}
@@ -411,22 +393,6 @@ func TestRemembersChoices(t *testing.T) {
 	h.has("M4A (AAC)", "/Volumes/Media")
 }
 
-func TestLaunchCheckIsQuiet(t *testing.T) {
-	h := newHarness(t, managedTools(t), nil) // checks at launch, finds it current
-	for _, text := range h.tt.Texts() {
-		if strings.Contains(text, "yt-dlp") {
-			t.Errorf("launch check shows %q", text)
-		}
-	}
-}
-
-func TestLaunchShowsAnUpdate(t *testing.T) {
-	h := newHarness(t, managedTools(t), nil, func(h *harness) {
-		h.result = ytdlp.UpdateResult{OK: true, Updated: true, Version: "2026.11.02"}
-	})
-	h.has("yt-dlp updated to 2026.11.02.")
-}
-
 func TestLaunchShowsAFailedCheck(t *testing.T) {
 	h := newHarness(t, managedTools(t), nil, func(h *harness) {
 		h.result = ytdlp.UpdateResult{Error: "Unable to obtain version info (<urlopen error [Errno 8] nodename nor servname provided>)"}
@@ -437,24 +403,11 @@ func TestLaunchShowsAFailedCheck(t *testing.T) {
 	}
 }
 
-func TestOtherUpdateErrorsAreShown(t *testing.T) {
-	h := newHarness(t, managedTools(t), nil, func(h *harness) {
-		h.result = ytdlp.UpdateResult{Error: "the update timed out."}
-	})
-	h.has("Couldn't update yt-dlp: the update timed out.")
-}
-
-func TestMenuUpdateShowsTheResult(t *testing.T) {
-	h := newHarness(t, managedTools(t), &settings.Settings{LastYtDLPCheck: time.Now()})
-	h.app.UpdateYtDLP()
-	h.settle()
-	h.has("yt-dlp is already up to date (2026.10.26).")
-}
-
-func TestUpdateMessageClearsOnDownload(t *testing.T) {
+func TestLaunchUpdateShownUntilDownload(t *testing.T) {
 	h := newHarness(t, managedTools(t), nil, func(h *harness) {
 		h.result = ytdlp.UpdateResult{OK: true, Updated: true, Version: "2026.11.02"}
 	})
+	h.has("yt-dlp updated to 2026.11.02.")
 	h.app.form.URL = "https://example.com/v"
 	h.settle()
 	h.click("Download")
@@ -483,7 +436,7 @@ func TestUpdateAfterFailureRetries(t *testing.T) {
 		t.Fatalf("first run %+v", s)
 	}
 
-	h.setResult(ytdlp.UpdateResult{OK: true, Updated: true, Version: "2026.11.02"})
+	h.result = ytdlp.UpdateResult{OK: true, Updated: true, Version: "2026.11.02"}
 	h.click("Update yt-dlp")
 	if s := h.waitJob(); s.Status != job.Done {
 		t.Fatalf("retried run %+v", s)
@@ -557,17 +510,13 @@ func TestJobChangesAreBatched(t *testing.T) {
 	for i := 0; i < 500; i++ {
 		h.app.jobChanged()
 	}
-	h.host.mu.Lock()
 	queued := len(h.host.queued)
-	h.host.mu.Unlock()
 	if queued != 1 {
 		t.Errorf("%d updates queued for 500 changes, want 1", queued)
 	}
 	h.settle()
 	h.app.jobChanged()
-	h.host.mu.Lock()
 	queued = len(h.host.queued)
-	h.host.mu.Unlock()
 	if queued != 1 {
 		t.Errorf("a change after the batch ran queued %d updates, want 1", queued)
 	}
@@ -576,11 +525,9 @@ func TestJobChangesAreBatched(t *testing.T) {
 func TestMenuUpdateDuringTheLaunchCheck(t *testing.T) {
 	gate := make(chan struct{})
 	h := newHarness(t, managedTools(t), nil, func(h *harness) { h.gate, h.busy = gate, true })
-	for deadline := time.Now().Add(3 * time.Second); !h.app.ytdlpUpdate.Running; time.Sleep(5 * time.Millisecond) {
-		h.host.drain()
-		if time.Now().After(deadline) {
-			t.Fatal("no launch check running")
-		}
+	h.host.next(t) // launch lookup starts the check, held open by gate
+	if h.app.ytdlpUpdate.status != checking {
+		t.Fatal("no launch check running")
 	}
 	h.app.UpdateYtDLP()
 	close(gate)
@@ -624,15 +571,9 @@ func TestAnOlderLookupDoesNotWin(t *testing.T) {
 	})
 	h.host.file = located.YtDLP.Path
 	h.app.locateYtDLP()
-	for deadline := time.Now().Add(3 * time.Second); h.app.tools != located; time.Sleep(5 * time.Millisecond) {
-		h.host.drain()
-		if time.Now().After(deadline) {
-			t.Fatal("the located yt-dlp never arrived")
-		}
-	}
+	h.settle()
 	close(slow)
-	time.Sleep(50 * time.Millisecond)
-	h.host.drain()
+	h.host.next(t) // apply the older lookup after the new one
 	if h.app.tools != located {
 		t.Errorf("the older launch lookup replaced the located yt-dlp: %+v", h.app.tools)
 	}

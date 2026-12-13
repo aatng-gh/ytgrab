@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.3
+
+- Simplified download validation, job tracking, and yt-dlp update handling.
+  The download options and settings are unchanged.
+
 ## 2.0.2
 
 - New app icon, drawn to the macOS icon grid so it sits at the same size as

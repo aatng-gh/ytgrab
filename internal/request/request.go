@@ -3,6 +3,7 @@
 package request
 
 import (
+	"cmp"
 	"regexp"
 	"slices"
 	"strconv"
@@ -158,43 +159,33 @@ type Browser string
 
 var Browsers = []Browser{"chrome", "safari", "firefox", "edge", "brave", "chromium", "opera", "vivaldi"}
 
-// Problem is a reason a request can't start, tied to the field to show it on.
-type Problem struct {
-	Field   Field
-	Message string
+// Problems holds a message for each invalid field. Empty means valid.
+type Problems struct {
+	URL, Range, Cookies, Output string
 }
 
-type Field string
+// First returns the first problem in form order, or "" for a valid request.
+func (p Problems) First() string {
+	return cmp.Or(p.URL, p.Range, p.Cookies, p.Output)
+}
 
-const (
-	FieldURL     Field = "url"
-	FieldRange   Field = "range"
-	FieldCookies Field = "cookies"
-	FieldOutput  Field = "output"
-)
-
-// Validate returns what stops the request from starting; none means ready.
-func (r Request) Validate() []Problem {
-	var problems []Problem
-	add := func(f Field, msg string) { problems = append(problems, Problem{f, msg}) }
-
+func (r Request) Validate() Problems {
+	var problems Problems
 	url := strings.TrimSpace(r.URL)
 	switch {
 	case url == "":
-		add(FieldURL, "Paste a link to download.")
+		problems.URL = "Paste a link to download."
 	case !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://"):
-		add(FieldURL, "The link must start with http:// or https://.")
+		problems.URL = "The link must start with http:// or https://."
 	}
 	if r.Range != nil {
-		if msg := r.Range.problem(); msg != "" {
-			add(FieldRange, msg)
-		}
+		problems.Range = r.Range.problem()
 	}
 	if r.Auth.Mode == PastedCookies && cookies.Count(r.Auth.Cookies) == 0 {
-		add(FieldCookies, "No cookies recognised. Paste a Netscape cookies.txt export.")
+		problems.Cookies = "No cookies recognised. Paste a Netscape cookies.txt export."
 	}
 	if r.OutputDir == "" {
-		add(FieldOutput, "Choose a folder to save to.")
+		problems.Output = "Choose a folder to save to."
 	}
 	return problems
 }

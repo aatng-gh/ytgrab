@@ -2,6 +2,19 @@ package view
 
 import "github.com/egoist/mygo"
 
+// Host is what the view needs from the desktop. WindowHost implements it for
+// a MyGo window; tests use a fake.
+type Host interface {
+	// Update runs fn on the main thread and redraws.
+	Update(fn func())
+	// ChooseFolder and ChooseFile return "" when cancelled.
+	ChooseFolder(start string) string
+	ChooseFile(title string) string
+	ReadClipboard() string
+	WriteClipboard(text string)
+	Reveal(path string)
+}
+
 // WindowHost is the Host of a MyGo window.
 func WindowHost(win *mygo.Window) Host { return windowHost{win} }
 

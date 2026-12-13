@@ -12,6 +12,7 @@ import (
 
 	"github.com/aatng-gh/ytgrab/internal/request"
 	"github.com/aatng-gh/ytgrab/internal/tools"
+	"github.com/aatng-gh/ytgrab/internal/ytdlp"
 )
 
 const cookie = ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tvalue"
@@ -101,27 +102,22 @@ exit 0`)
 			t.Errorf("progress line in log: %q", line)
 		}
 	}
+	s.Log[0] = "changed"
+	if r.State().Log[0] == "changed" {
+		t.Error("State shares its log with the runner")
+	}
 	if changes.Load() == 0 {
 		t.Error("onChange never called")
 	}
 }
 
-func TestPhases(t *testing.T) {
-	r, _ := runner(t)
-	gate := filepath.Join(t.TempDir(), "gate")
-	found := fake(t, `
-echo "@@PROG@@ 10.0%|1MiB/s|00:09|T"
-echo "[ExtractAudio] Destination: /out/T.m4a"
-while [ ! -e `+gate+` ]; do sleep 0.02; done`)
-	if err := r.Start(req(t), found); err != nil {
-		t.Fatal(err)
-	}
-	s := wait(t, r, 5*time.Second, func(s State) bool { return s.Status == Processing })
-	if s.Phase != "extracting" || s.Progress != -1 || s.Speed != "" || s.ETA != "" || s.File != "/out/T.m4a" {
+func TestProcessingClearsDownloadProgress(t *testing.T) {
+	s := State{Status: Downloading, Progress: 0.1, Speed: "1MiB/s", ETA: "00:09"}
+	line := "[ExtractAudio] Destination: /out/T.m4a"
+	s.apply(line, ytdlp.ParseLine(line))
+	if s.Status != Processing || s.Phase != ytdlp.Extracting || s.Progress != -1 || s.Speed != "" || s.ETA != "" || s.File != "/out/T.m4a" {
 		t.Errorf("processing state %+v", s)
 	}
-	os.WriteFile(gate, nil, 0o600)
-	wait(t, r, 5*time.Second, finished)
 }
 
 func TestDownloadingState(t *testing.T) {
@@ -301,30 +297,13 @@ while :; do sleep 0.05; done`)
 	r.Close()
 }
 
-func TestLogIsCapped(t *testing.T) {
-	r, _ := runner(t)
-	found := fake(t, `i=0; while [ $i -lt 2100 ]; do echo "line $i"; i=$((i+1)); done`)
-	if err := r.Start(req(t), found); err != nil {
-		t.Fatal(err)
+func TestLogKeepsNewestLines(t *testing.T) {
+	var s State
+	for i := 0; i <= maxLogLines; i++ {
+		s.log(strconv.Itoa(i))
 	}
-	s := wait(t, r, 10*time.Second, finished)
-	if len(s.Log) != maxLogLines {
-		t.Fatalf("log has %d lines", len(s.Log))
-	}
-	if last := s.Log[len(s.Log)-2]; last != "line 2099" {
-		t.Errorf("second-last log line %q", last)
-	}
-}
-
-func TestStateIsACopy(t *testing.T) {
-	r, _ := runner(t)
-	if err := r.Start(req(t), fake(t, "echo one")); err != nil {
-		t.Fatal(err)
-	}
-	s := wait(t, r, 5*time.Second, finished)
-	s.Log[0] = "changed"
-	if r.State().Log[0] == "changed" {
-		t.Error("State shares its log with the runner")
+	if len(s.Log) != maxLogLines || s.Log[0] != "1" || s.Log[maxLogLines-1] != strconv.Itoa(maxLogLines) {
+		t.Error("log did not retain the newest lines")
 	}
 }
 

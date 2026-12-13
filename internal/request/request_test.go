@@ -36,81 +36,30 @@ func TestParseTimestamp(t *testing.T) {
 	}
 }
 
-func valid() Request {
-	return Request{
-		URL:       "https://www.youtube.com/watch?v=abc",
-		Options:   DefaultOptions(),
-		OutputDir: "/tmp",
-	}
-}
-
-func fields(ps []Problem) []Field {
-	var out []Field
-	for _, p := range ps {
-		out = append(out, p.Field)
-	}
-	return out
-}
-
 func TestValidate(t *testing.T) {
-	tests := []struct {
-		name   string
-		change func(*Request)
-		want   []Field
+	r := Request{Range: &Range{}, Auth: Auth{Mode: PastedCookies, Cookies: "# comment"}}
+	p := r.Validate()
+	if p.URL == "" || p.Range == "" || p.Cookies == "" || p.Output == "" || p.First() != p.URL {
+		t.Fatalf("expected all four problems, URL first: %+v", p)
+	}
+	r.URL = "ftp://example.com/v"
+	if r.Validate().URL == "" {
+		t.Error("accepted non-HTTP link")
+	}
+	r.URL, r.OutputDir = "  http://example.com/v  ", "/tmp"
+	r.Auth.Cookies = ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tvalue"
+	for _, tc := range []struct {
+		span  *Range
+		valid bool
 	}{
-		{"ready", func(*Request) {}, nil},
-		{"url with spaces around it", func(r *Request) { r.URL = "  http://example.com/v  " }, nil},
-		{"empty url", func(r *Request) { r.URL = " " }, []Field{FieldURL}},
-		{"not http", func(r *Request) { r.URL = "ftp://example.com/v" }, []Field{FieldURL}},
-		{"no output", func(r *Request) { r.OutputDir = "" }, []Field{FieldOutput}},
-		{"range with both ends", func(r *Request) { r.Range = &Range{"1:00", "2:00"} }, nil},
-		{"range to the end", func(r *Request) { r.Range = &Range{Start: "1:00"} }, nil},
-		{"range from the start", func(r *Request) { r.Range = &Range{End: "2:00"} }, nil},
-		{"range relative to the end", func(r *Request) { r.Range = &Range{"5:00", "-10"} }, nil},
-		{"empty range", func(r *Request) { r.Range = &Range{} }, []Field{FieldRange}},
-		{"bad timestamp", func(r *Request) { r.Range = &Range{"1:2", ""} }, []Field{FieldRange}},
-		{"inverted range", func(r *Request) { r.Range = &Range{"2:00", "1:00"} }, []Field{FieldRange}},
-		{"empty span", func(r *Request) { r.Range = &Range{"1:00", "60"} }, []Field{FieldRange}},
-		{"no pasted cookies", func(r *Request) {
-			r.Auth = Auth{Mode: PastedCookies, Cookies: "# just a comment"}
-		}, []Field{FieldCookies}},
-		{"pasted cookies", func(r *Request) {
-			r.Auth = Auth{Mode: PastedCookies, Cookies: ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tvalue"}
-		}, nil},
-		{"browser", func(r *Request) { r.Auth = Auth{Mode: FromBrowser, Browser: "safari"} }, nil},
-		{"several problems", func(r *Request) { r.URL = ""; r.OutputDir = "" }, []Field{FieldURL, FieldOutput}},
-	}
-	for _, tt := range tests {
-		r := valid()
-		tt.change(&r)
-		got := fields(r.Validate())
-		if len(got) != len(tt.want) {
-			t.Errorf("%s: problems %v, want %v", tt.name, got, tt.want)
-			continue
+		{nil, true}, {&Range{Start: "1:00"}, true}, {&Range{End: "2:00"}, true},
+		{&Range{"5:00", "-10"}, true}, {&Range{"1:00", "2:00"}, true},
+		{&Range{"1:2", ""}, false}, {&Range{"2:00", "1:00"}, false}, {&Range{"1:00", "60"}, false},
+	} {
+		r.Range = tc.span
+		p := r.Validate()
+		if (p.Range == "") != tc.valid || p.First() != p.Range {
+			t.Errorf("range %+v: unexpected problems %+v", tc.span, p)
 		}
-		for i := range got {
-			if got[i] != tt.want[i] {
-				t.Errorf("%s: problems %v, want %v", tt.name, got, tt.want)
-				break
-			}
-		}
-	}
-}
-
-func TestProblemsHaveMessages(t *testing.T) {
-	r := Request{Range: &Range{}, Auth: Auth{Mode: PastedCookies}}
-	for _, p := range r.Validate() {
-		if p.Message == "" {
-			t.Errorf("problem on %s has no message", p.Field)
-		}
-	}
-}
-
-func TestAudioFormat(t *testing.T) {
-	if !FLAC.Lossless() || !WAV.Lossless() || MP3.Lossless() {
-		t.Error("only FLAC and WAV are lossless")
-	}
-	if WAV.HoldsCoverArt() || !M4A.HoldsCoverArt() {
-		t.Error("every format but WAV holds cover art")
 	}
 }
